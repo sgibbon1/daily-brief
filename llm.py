@@ -1,8 +1,25 @@
-"""llm.py — provider-agnostic chat completion (Anthropic or Gemini).
+"""llm.py — provider-agnostic chat completion (Claude subscription, Anthropic API, or Gemini).
 
 Identical copy in each project (daily_brief/, natsec_jobs/, seanipedia/). Pick the
-provider with AI_PROVIDER in .env: "anthropic" (default) or "gemini". Every call is
-logged via usage_log.log_usage, so token/cost tracking works on either provider.
+provider with AI_PROVIDER in .env:
+    "claude_cli" — Sean's claude.ai SUBSCRIPTION via headless Claude Code
+                   (`claude -p`), Gemini as automatic fallback. Live default
+                   in all three .env files since 2026-11-29.
+    "gemini"     — Gemini REST only (the 2026-07 → 2026-11 setup).
+    "anthropic"  — pay-per-token Anthropic API (the code default if unset).
+Every call is logged via usage_log.log_usage, so token tracking works on any
+provider (subscription rows are logged as "<model> (subscription)" at $0).
+
+CLAUDE_CLI NOTES (load-bearing — see _call_claude_cli):
+  * Uses the login from `claude auth login` (macOS Keychain). If it lapses,
+    calls fail and fall back to Gemini; fix with `claude auth login` again.
+  * ANTHROPIC_API_KEY is STRIPPED from the child's environment: with it set,
+    Claude Code would silently bill the API instead of the subscription.
+  * Runs from an empty neutral folder with tools, settings, MCP servers and
+    slash commands off and our own system prompt, so nothing of Sean's (his
+    CLAUDE.md, auto-memory — it DID leak when run from ai_code/) reaches the
+    prompt, and each call costs only ~1k tokens of overhead.
+  * Draws on the same 5-hour usage window as Sean's interactive Claude use.
 
     from llm import complete
     text = complete(system="You are…", user="Summarize X",
@@ -37,9 +54,14 @@ synthesis work (validated against real weekly-report generation).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import requests
 
@@ -145,6 +167,124 @@ def _call_gemini(system: str, user: str, max_tokens: int, model: str,
     return resp.json()
 
 
+# ── Claude via subscription (headless Claude Code) ──────────────────────────
+
+def _default_claude_model() -> str:
+    return os.environ.get("CLAUDE_MODEL", "claude-opus-5-5").strip()
+
+
+def _claude_bin() -> str:
+    # launchd's PATH doesn't include ~/.local/bin, where the installer puts
+    # `claude`, so look there explicitly. CLAUDE_BIN overrides.
+    found = (os.environ.get("CLAUDE_BIN") or shutil.which("claude")
+             or str(Path.home() / ".local/bin/claude"))
+    return found
+
+
+# Empty working folder for every call. Claude Code loads CLAUDE.md files and
+# per-project auto-memory based on the folder it runs in; run from ai_code/ and
+# Sean's memory index showed up in the prompt (verified 2026-11-29).
+_NEUTRAL_CWD = Path.home() / "Library/Caches/llm-claude-cli"
+
+
+class _UsageLimit(RuntimeError):
+    """Subscription allowance exhausted — retrying Claude is pointless."""
+
+
+def _call_claude_cli(system: str, user: str, model: str, thinking_level: str,
+                     response_schema: dict | None) -> tuple[str, dict]:
+    """One headless `claude -p` call. Returns (text, usage dict)."""
+    schema = response_schema
+    wrapped = False
+    if schema and schema.get("type") != "object":
+        # Claude's structured output needs an OBJECT at the top level (an array
+        # schema 400s: "input_schema.type: Input should be 'object'"). Wrap it
+        # and unwrap the answer, so callers still get the bare array back.
+        schema = {"type": "object", "properties": {"items": schema},
+                  "required": ["items"]}
+        wrapped = True
+
+    cmd = [_claude_bin(), "-p", "--model", model,
+           "--system-prompt", system or "You are a helpful assistant.",
+           "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+           "--disable-slash-commands", "--no-session-persistence",
+           "--output-format", "json",
+           # Gemini-era "low"/"high" thinking levels map onto Claude's effort.
+           "--effort", "high" if thinking_level == "high" else "low"]
+    if schema:
+        cmd += ["--json-schema", json.dumps(schema)]
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+    _NEUTRAL_CWD.mkdir(parents=True, exist_ok=True)
+    try:
+        # The user prompt goes on stdin: a day's email can be far bigger than
+        # the OS limit on command-line arguments.
+        proc = subprocess.run(cmd, input=user, capture_output=True, text=True,
+                              cwd=_NEUTRAL_CWD, env=env, timeout=900)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Claude CLI timed out after 900s")
+    try:
+        out = json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError(f"Claude CLI gave no JSON (rc={proc.returncode}): "
+                           f"{(proc.stderr or proc.stdout)[-500:]}")
+    if out.get("is_error"):
+        msg = str(out.get("result") or out.get("api_error_status") or "unknown error")
+        if "usage limit" in msg.lower() or "limit reached" in msg.lower():
+            raise _UsageLimit(f"Claude subscription limit: {msg}")
+        raise RuntimeError(f"Claude CLI error: {msg}")
+
+    if schema:
+        data = out.get("structured_output")
+        if data is None:
+            raise RuntimeError("Claude CLI returned no structured_output")
+        if wrapped:
+            data = data.get("items", [])
+        text = json.dumps(data)        # callers json.loads() the text, as with Gemini
+    else:
+        text = out.get("result") or ""
+        if not text.strip():
+            raise RuntimeError("Claude CLI returned an empty answer")
+    return text, out.get("usage") or {}
+
+
+def _log_claude_cli(usage: dict, model: str, project: str, script: str, label: str) -> None:
+    class _U:
+        input_tokens = int(usage.get("input_tokens", 0) or 0)
+        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        cache_creation_input_tokens = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        cache_read_input_tokens = int(usage.get("cache_read_input_tokens", 0) or 0)
+
+    class _R:
+        usage = _U()
+
+    # "(subscription)" keeps the row out of the API price table → $0, which is
+    # what it costs; the token counts still show how much allowance it used.
+    log_usage(_R(), project=project, script=script,
+              model=f"{model} (subscription)", label=label)
+
+
+def _complete_claude_cli(system, user, thinking_level, response_schema,
+                         project, script, label) -> str:
+    model = _default_claude_model()
+    last = None
+    for attempt in range(2):
+        try:
+            text, usage = _call_claude_cli(system, user, model, thinking_level,
+                                           response_schema)
+            _log_claude_cli(usage, model, project, script, label)
+            return text
+        except _UsageLimit:
+            raise
+        except Exception as exc:
+            last = exc
+            if attempt == 0:
+                time.sleep(10)
+    raise last
+
+
 def complete(*, system: str, user: str, max_tokens: int, anthropic_model: str,
              gemini_model: str | None = None, project: str, script: str,
              label: str = "", max_retries: int = 8, thinking_level: str = "low",
@@ -165,10 +305,25 @@ def complete(*, system: str, user: str, max_tokens: int, anthropic_model: str,
     and callers should keep their fence-stripping/parse guards for it.
     """
     gem_model = gemini_model or _default_gemini_model()
+    provider = get_ai_provider()
+
+    if provider == "claude_cli":
+        try:
+            return _complete_claude_cli(system, user, thinking_level,
+                                        response_schema, project, script, label)
+        except Exception as exc:
+            # Fallback, not failure: a lapsed login, a used-up 5-hour window or
+            # an outage shouldn't cost Sean his morning brief.
+            if not os.environ.get("GEMINI_API_KEY"):
+                raise
+            print(f"[llm] Claude (subscription) failed — falling back to Gemini: "
+                  f"{str(exc)[:300]}", file=sys.stderr)
+            provider = "gemini"
+            label = f"{label} (fallback)".strip()
 
     for attempt in range(max_retries):
         try:
-            if get_ai_provider() == "gemini":
+            if provider == "gemini":
                 resp_json = _call_gemini(system, user, max_tokens, gem_model,
                                          thinking_level, response_schema)
                 _log_gemini(resp_json, gem_model, project, script, label)

@@ -1355,7 +1355,10 @@ def _unmask_links(md: str, store: dict) -> str:
     # A token can lose its closing bracket when the model's output is cut off
     # mid-marker. Restore it so the URL can still be paired, rather than
     # shipping a visible "⟦L41" into the brief.
-    md = re.sub(r"⟦L(\d+)(?!⟧)", r"⟦L\1⟧", md)
+    # The lookahead must also refuse a DIGIT: with only (?!⟧), "⟦L10⟧" let \d+
+    # backtrack to "1", turning it into "⟦L1⟧0⟧" — marker 10 got marker 1's URL
+    # and a stray "0⟧" was shipped (seen in briefs through 2026-11-29).
+    md = re.sub(r"⟦L(\d+)(?![\d⟧])", r"⟦L\1⟧", md)
     for key, (text, url) in store.items():
         md = md.replace(f"[{text}]{key}", f"[{text}]({url})")
         md = md.replace(key, f"({url})")      # token survived without its text
