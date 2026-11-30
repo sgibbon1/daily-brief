@@ -134,7 +134,10 @@ def _call_gemini(system: str, user: str, max_tokens: int, model: str,
             "x-goog-api-key": os.environ["GEMINI_API_KEY"],
         },
         json=body,
-        timeout=120,
+        # (connect, read) seconds. A long synthesis or a busy Gemini can take
+        # well over two minutes to answer; 120s read timeouts crashed the brief
+        # five mornings running (2026-11-25 → 11-29) before a single retry.
+        timeout=(15, 300),
     )
     if resp.status_code >= 400:
         # Keep "rate"/429/503-shaped errors recognizable to the retry loop below.
@@ -192,9 +195,13 @@ def complete(*, system: str, user: str, max_tokens: int, anthropic_model: str,
             # because none of the original markers matched a 500. Matching
             # "error 500" (our own message prefix) not bare "500" so token
             # counts etc. inside an error body can't false-positive.
+            # "timed out"/connection errors: a slow or dropped response is as
+            # transient as a 503 — retry it instead of crashing the whole run.
             transient = any(s in err for s in
                             ("rate", "429", "quota", "overloaded", "529", "503",
-                             "error 500", "high demand", "internal server error"))
+                             "error 500", "high demand", "internal server error",
+                             "timed out", "timeout", "connection aborted",
+                             "connection reset", "remotedisconnected"))
             if transient and attempt < max_retries - 1:
                 # Cap at 60s per wait: 2,4,8,16,32,60,60 ≈ 3 minutes of total
                 # patience across 8 attempts — these are unattended nightly

@@ -66,4 +66,11 @@ cd "$SCRIPT_DIR"
 # this one is the place to look.
 echo "=== $(date '+%F %T') daily_brief_v2.py start ===" >> "$HOME/Library/Logs/daily-brief-detail.log"
 /usr/bin/python3 daily_brief_v2.py >> "$HOME/Library/Logs/daily-brief-detail.log" 2>&1
-echo "=== $(date '+%F %T') daily_brief_v2.py end (rc=$?) ===" >> "$HOME/Library/Logs/daily-brief-detail.log"
+# Capture the exit code BEFORE anything else runs. The old line read $? inside
+# "$(date ...)", so it logged date's status (always 0), and the script then
+# exited with echo's status (also 0): a crashed brief looked like a success,
+# resilient_run.sh never retried, and five days of failures (2026-11-25 →
+# 11-29) went unnoticed while yesterday's carryover stood in for the brief.
+rc=$?
+echo "=== $(date '+%F %T') daily_brief_v2.py end (rc=$rc) ===" >> "$HOME/Library/Logs/daily-brief-detail.log"
+exit $rc
