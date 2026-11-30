@@ -1295,14 +1295,17 @@ TOPIC_WEIGHTS = {
 # 0.0 = purely today's volume (the old behaviour), 1.0 = a fixed masthead.
 TOPIC_WEIGHT_BLEND = 0.5
 
-# Budget for section PROSE, before assembly. Sean's target is ~3,500 words in
-# the finished brief, but two things sit between this number and that one:
+# Budget for section PROSE, before assembly. Sean's target (2026-11-29) is
+# ~10 minutes of reading ≈ 2,500 words in the finished brief, to be calibrated
+# as Claude-era briefs come in (was ~3,500 → cap 2,800 through 2026-11-29).
+# Two things sit between this number and the finished length:
 # assembly adds ~250 words of headings and Reviewed checkboxes, and the
 # compressor lands ~15% over whatever budget it is given. Measured 2026-08-26:
-# a 3,500 cap shipped 4,424 readable words. 2,800 is set to land near 3,500.
+# a 3,500 cap shipped 4,424 readable words. So (2,500 − 250) / 1.15 ≈ 1,950.
+# CAVEAT: the 15% overshoot was measured on Gemini; re-measure on Claude.
 # Collapsed sections (Coverage, Upcoming Events) are outside this budget — they
 # are a reference list, not reading. Re-measure before changing.
-BRIEF_WORD_CAP = 2800
+BRIEF_WORD_CAP = 1950
 MIN_SECTION_WORDS = 120
 # Calibration dial for the compressor's bias against its stated budget.
 # Was 1.4 while the model systematically UNDER-shot (54% of target). Masking the
