@@ -331,6 +331,34 @@ def _is_personal_sender(e: dict) -> bool:
     return any(p in e.get("sender", "").lower() for p in PERSONAL_SENDER_PATTERNS)
 
 
+def _callout(title: str, lines: list[str], kind: str = "note") -> list[str]:
+    """A collapsed Obsidian callout: title row, then every line quoted."""
+    return [f"> [!{kind}]- {title}"] + [f"> {l}" if l else ">" for l in lines]
+
+
+def _short(text: str, n: int = 48) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def _coverage_callout(emails: list[dict]) -> list[str]:
+    """Off-domain mail, one line per sender, busiest first, up to 3 subjects."""
+    if not emails:
+        return ["_Nothing filtered as off-domain._"]
+    by_sender: dict[str, list[str]] = {}
+    for e in emails:
+        by_sender.setdefault(_sender_name(e["sender"]), []).append(e["subject"])
+    lines = []
+    for name, subjects in sorted(by_sender.items(), key=lambda kv: (-len(kv[1]), kv[0].lower())):
+        shown = " · ".join(_short(x) for x in subjects[:3])
+        more = f" · +{len(subjects) - 3} more" if len(subjects) > 3 else ""
+        count = f" ({len(subjects)})" if len(subjects) > 1 else ""
+        lines.append(f"- **{name}**{count} — {shown}{more}")
+    return _callout(f"{len(emails)} email(s) from {len(by_sender)} senders filtered "
+                    f"as off-domain (left unread in your inbox)", lines)
+
+
+
 def _sender_name(sender: str) -> str:
     from email.utils import parseaddr
     name, addr = parseaddr(sender)
@@ -1860,21 +1888,24 @@ def assemble_brief(sections: dict[str, str], events: list[dict],
     # Coverage audit — email the router judged OFF-domain. These are LEFT UNREAD
     # in the inbox (the reader's own to-do list), so this is just a check on the
     # filter, not a list of things that were cleared.
-    out += ["## Coverage",
-            f"<details><summary>{len(non_relevant)} email(s) filtered as off-domain "
-            f"(left unread in your inbox, not surfaced)</summary>", ""]
-    for e in non_relevant:
-        out.append(f"- [{_sender_name(e['sender'])}]({e['link']}) — {e['subject']}")
-    out += ["", "</details>", ""]
+    #
+    # Rendered as COLLAPSED OBSIDIAN CALLOUTS ("> [!note]-"), not <details>:
+    # Obsidian's editing view doesn't render markdown inside an HTML block, so
+    # the old <details> list showed every raw message:// URL as colour-coded
+    # source text — "sprawling, multicolored, and unreadable" (Sean, 2026-11-30).
+    # Coverage is also GROUPED BY SENDER with plain-text subjects and no links:
+    # it exists to spot a misfiled newsletter at a glance, and the mail is still
+    # unread in the inbox if one needs opening.
+    out += ["## Coverage", *_coverage_callout(non_relevant), ""]
 
     # Personal/professional mail is listed by SUBJECT ONLY, never summarized, and
-    # never marked read — it's the reader's own correspondence to answer.
+    # never marked read — it's the reader's own correspondence to answer. These
+    # keep their links: they're short lists of things to act on.
     if personal:
-        out += [f"<details><summary>{len(personal)} personal/professional email(s) "
-                f"— left untouched for you to handle</summary>", ""]
-        for e in personal:
-            out.append(f"- [{_sender_name(e['sender'])}]({e['link']}) — {e['subject']}")
-        out += ["", "</details>", ""]
+        out += _callout(f"{len(personal)} personal/professional email(s) — left "
+                        f"untouched for you to handle",
+                        [f"- [{_sender_name(e['sender'])}]({e['link']}) — {e['subject']}"
+                         for e in personal]) + [""]
 
     # Safety net: relevant email that, for whatever reason, never made it into a
     # synthesized section (see synthesize_topic's `_verified` flag). This should
@@ -1883,13 +1914,12 @@ def assemble_brief(sections: dict[str, str], events: list[dict],
     # read without a summary" holds anyway, at the cost of leaving these unread
     # for a manual look instead of silently marking them read.
     if unverified:
-        out += ["## ⚠ Flagged — Left Unread (Safety Check)",
-                f"<details><summary>{len(unverified)} email(s) were judged relevant "
-                f"but didn't make it into a synthesized section, so they were NOT "
-                f"marked read — please check manually</summary>", ""]
-        for e in unverified:
-            out.append(f"- [{_sender_name(e['sender'])}]({e['link']}) — {e['subject']}")
-        out += ["", "</details>", ""]
+        out += ["## ⚠ Flagged — Left Unread (Safety Check)"]
+        out += _callout(f"{len(unverified)} email(s) were judged relevant but didn't "
+                        f"make it into a synthesized section, so they were NOT marked "
+                        f"read — please check manually",
+                        [f"- [{_sender_name(e['sender'])}]({e['link']}) — {e['subject']}"
+                         for e in unverified], kind="warning") + [""]
 
     # Mail already read (by you, in Gmail) before this run's fetch even started —
     # `is:unread` skipped it, so it was never routed and never appears in
